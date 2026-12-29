@@ -166,8 +166,10 @@ BarWidget {
   // the useful gesture is "back where I came from" and only the path knows
   // where that is. Empty means the picker is at home, showing favorites.
   //
-  // Each frame is { service, id, title }. The first frame's id is "root", which
-  // is where every service starts.
+  // Each frame is { service, id, title, kind }. The first frame's id is "root",
+  // which is where every service starts. `kind` is set only when the frame is an
+  // album or a playlist the queue takes whole (`playsWhole`), and is what lets a
+  // song chosen inside it play on into the rest.
   property var browseStack: []
   property var browseItems: []
   property string browseStatus: ""
@@ -175,6 +177,13 @@ BarWidget {
   /// already gone back belongs to a container nobody is looking at, and showing
   /// it would silently move them somewhere they did not ask to be.
   property string browseAnsweredFor: ""
+  /// The frame the fetch in flight was launched for. Moving on while it runs
+  /// cannot start another, so its reply is dropped and the finishing run
+  /// fetches the frame now open - see `resyncBrowse`.
+  property string browseAskedFor: ""
+  /// Whether this x2rock has `play-item --track`, which 0.2.0 does not. Without
+  /// it a song past the first plays alone, as it did before the flag existed.
+  property bool canStartAtTrack: false
 
   readonly property bool browsing: browseStack.length > 0
   readonly property var browseFrame: browsing ? browseStack[browseStack.length - 1] : null
@@ -749,16 +758,37 @@ BarWidget {
     else if (row.kind === "backToResults") root.closeServiceResults()
     else if (row.kind === "browseService") root.browseInto(row.item.service, "root", row.item.service)
     else if (row.kind === "linkService") root.linkService(row.item.service)
-    else if (row.kind === "container")
-      // The row's own service when it has one - a container can arrive as a
-      // *search* hit, with no browse frame open to inherit a service from.
-      root.browseInto(row.item.service || (root.browseFrame ? root.browseFrame.service : ""),
-                      row.item.id, row.item.name)
-    else if (row.kind === "browseItem") root.playSearchResult(root.pickingFor, row.item)
+    else if (row.kind === "container") {
+      // An album or a playlist plays, whole; its chevron, or Right, opens it.
+      // Every other container is only a place to go.
+      if (root.playsWhole(row.item)) root.playSearchResult(root.pickingFor, row.item)
+      else root.openRow(row)
+    }
+    else if (row.kind === "browseItem") root.playBrowseItem(root.pickingFor, row.item)
     else if (row.kind === "up") root.browseUp()
     // "note" is not actionable; selecting it and pressing Enter does nothing,
     // which is better than closing the picker on a row that said "Nothing
     // found".
+  }
+
+  /// Go into a row rather than play it: what its chevron does, and Right. False
+  /// for a row with nothing behind it.
+  function openRow(row) {
+    if (!row) return false
+    if (row.kind === "container") {
+      // The row's own service when it has one - a container can arrive as a
+      // *search* hit, with no browse frame open to inherit a service from.
+      root.browseInto(row.item.service || (root.browseFrame ? root.browseFrame.service : ""),
+                      row.item.id, row.item.name,
+                      root.playsWhole(row.item) ? String(row.item.type) : "")
+      return true
+    }
+    if (row.kind === "browseService" || row.kind === "servicesIndex"
+        || row.kind === "recentIndex" || row.kind === "serviceHeader") {
+      root.activateRow(row)
+      return true
+    }
+    return false
   }
 
   readonly property var shownBookmarks: {
@@ -799,6 +829,7 @@ BarWidget {
     root.loadFavorites()
     root.loadBookmarks()
     root.loadRecent()
+    if (!root.canStartAtTrack && !trackFlagProc.running) trackFlagProc.running = true
     // Re-read on every open, like favorites: an account linked in a terminal
     // minutes ago should not need a shell restart to reach the picker.
     root.loadLinkedServices()
@@ -1088,7 +1119,10 @@ BarWidget {
   Process {
     id: browseProc
     onExited: function(code) {
-      if (code !== 0) {
+      // Deferred for the reason `queueProc` defers its own: this and
+      // `onStreamFinished` can land in either order.
+      Qt.callLater(root.resyncBrowse)
+      if (code !== 0 && root.browseAskedFor === root.browseKey(root.browseFrame)) {
         // Gentle here, blunt in the CLI. A container that will not open leaves
         // the path where it is, so "back" still works: the alternative is
         // dropping someone out of a tree they were halfway down.
@@ -1106,12 +1140,20 @@ BarWidget {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        // A reply for a frame since left. Shown under the one now open, its
+        // rows would carry their places into the wrong album.
+        if (root.browseAskedFor !== root.browseKey(root.browseFrame)) return
         // `[]` is an empty container, which is an answer.
         var items = root.itemsFrom(text)
         if (items === null) {
           root.browseStatus = root.strings.browseError
           return
         }
+        // Each song's place in the whole list, taken here so that filtering
+        // the list cannot renumber it.
+        var place = 0
+        for (var i = 0; i < items.length; i++)
+          if (!items[i].container) items[i].place = ++place
         root.browseItems = items
         root.browseAnsweredFor = root.browseKey(root.browseFrame)
         root.browseStatus = ""
@@ -1121,8 +1163,9 @@ BarWidget {
   }
 
   /// Descend. The frame is pushed before the reply arrives so the path and the
-  /// back row are correct while it is still in flight.
-  function browseInto(service, id, title) {
+  /// back row are correct while it is still in flight. `kind` is the container's
+  /// own when the queue takes it whole, and empty otherwise.
+  function browseInto(service, id, title, kind) {
     // A browse frame and the drill-in are both full-surface, and `pickerRows`
     // answers the drill-in first - so opening a container from inside one would
     // fetch the frame, grow the stack and show none of it. The drill-in is
@@ -1131,7 +1174,8 @@ BarWidget {
     root.closeServiceResults()
     if (!service || !id) return
     var stack = root.browseStack.slice()
-    stack.push({ service: service, id: id, title: String(title || id) })
+    stack.push({ service: service, id: id, title: String(title || id),
+                 kind: String(kind || "") })
     root.browseStack = stack
     root.resetBrowseView()
     root.fetchBrowse()
@@ -1182,9 +1226,16 @@ BarWidget {
     // A frame naming no service is the index, which answers itself.
     if (!frame || !frame.service || browseProc.running) return
     root.browseStatus = root.strings.browseLoading
+    root.browseAskedFor = root.browseKey(frame)
     browseProc.command = [root.command, "browse", "-s", frame.service,
                           "--json", "--count", String(root.browseCount), frame.id]
     browseProc.running = true
+  }
+
+  /// Fetch the frame on screen if the run that just ended was for another one.
+  function resyncBrowse() {
+    if (browseProc.running || !root.browsing) return
+    if (root.browseAskedFor !== root.browseKey(root.browseFrame)) root.fetchBrowse()
   }
 
   function clearBrowse() {
@@ -1203,6 +1254,17 @@ BarWidget {
   /// that cannot work.
   function canQueue(item) {
     return !!(item && item.queueable === true) && !root.householdUpnpOff
+  }
+
+  /// Whether pressing a container plays it: an album or a playlist, which the
+  /// player expands into the queue itself. `canQueue` is asked as well because a
+  /// household with UPnP off has no queue to put it in, and then opening it is
+  /// all that works. An audiobook is queueable too but is left to its chapters.
+  function playsWhole(item) {
+    if (!item || !item.container || !root.canQueue(item)) return false
+    var kind = String(item.type || "").toLowerCase()
+    return kind === "album" || kind === "playlist"
+           || kind === "tracklist" || kind === "artisttracklist"
   }
 
   Process {
@@ -1229,7 +1291,8 @@ BarWidget {
   // `play-item`, not `search --play N`: the widget already holds the id, and
   // re-running the search to find it again would cost a second round trip and
   // could land on a different hit if the service reordered.
-  function playSearchResult(room, item) {
+  // `track` starts an album or a playlist at that song; the first needs no flag.
+  function playSearchResult(room, item, track) {
     if (!item || playProc.running) return
     root.focusedName = room
     var service = root.serviceOf(item)
@@ -1242,10 +1305,36 @@ BarWidget {
                    String(item.id), "--title", String(item.name || ""),
                    "-r", room]
     if (item.type) command.push("--kind", String(item.type))
+    if (track > 1) command.push("--track", String(track))
     playProc.command = command
     playProc.running = true
     root.closePicker()
     root.backToRooms()
+  }
+
+  /// A row inside an open container. A song in an album or a playlist plays the
+  /// container from that song, so the rest follows it; anything else plays alone.
+  function playBrowseItem(room, item) {
+    var frame = root.browseFrame
+    var place = item ? Number(item.place) || 0 : 0
+    if (!frame || !frame.kind || place < 1 || !root.canQueue(item)
+        || (place > 1 && !root.canStartAtTrack)) {
+      root.playSearchResult(room, item)
+      return
+    }
+    root.playSearchResult(room, { id: frame.id, name: frame.title, type: frame.kind,
+                                  service: frame.service }, place)
+  }
+
+  // Asked of the help text rather than the version: a build from source between
+  // releases has the flag and still calls itself 0.2.0.
+  Process {
+    id: trackFlagProc
+    command: [root.command, "play-item", "--help"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.canStartAtTrack = /--track\b/.test(text || "")
+    }
   }
 
   Process {
@@ -2515,17 +2604,18 @@ BarWidget {
   /// A browse row's second line: its kind, and whatever the service offered as
   /// a description. Not the service name - the title bar already says it.
   ///
-  /// **A container shows no kind at all.** The `\u203a` at the end of the row
+  /// **A container that only opens shows no kind.** The `\u203a` at the end of the row
   /// already says "somewhere to go", and the word underneath would be the
   /// service's own jargon rather than anything a person wants: TuneIn types
   /// every one of its featured sections `container`, so its root read
   /// "iHeartRadio / container", and iHeartRadio types one of its own
   /// `favorites`. Both are implementation words that leaked to the surface.
   /// A *playable* row keeps its kind, because "stream" or "album" is a real
-  /// answer to what pressing it will do.
+  /// answer to what pressing it will do - and that includes an album or a
+  /// playlist, which plays whole.
   function browseSubtitle(item) {
     var parts = []
-    if (item.type && !item.container)
+    if (item.type && (!item.container || root.playsWhole(item)))
       parts.push(root.kindLabel(item.type, String(item.type).toLowerCase()))
     if (item.description) parts.push(String(item.description))
     return parts.join(" · ")
@@ -2703,6 +2793,9 @@ BarWidget {
     // The + button'''s tooltip. A verb, because the glyph alone does not say
     // whether it adds here or plays next.
     "addToQueue": "Add to queue",
+    // The chevron's tooltip on an album or a playlist, where pressing the row
+    // itself plays it.
+    "openContainer": "See what is in it",
     // A queue row the player holds no metadata for. Says whose silence it is.
     "untitledTrack": "(no title from the player)",
     "searchError": "Could not reach %1",
@@ -4075,6 +4168,9 @@ BarWidget {
           } else if (event.key === Qt.Key_Backspace) {
             // By code point, so an emoji or other astral character goes whole.
             filterField.text = Array.from(filterField.text).slice(0, -1).join("")
+          } else if (event.key === Qt.Key_Right) {
+            // The way into an album or a playlist, which Enter plays.
+            if (!root.openRow(items[root.selectedIndex])) return
           } else if (event.key === Qt.Key_Down) {
             root.selectedIndex = root.stepSelection(1)
           } else if (event.key === Qt.Key_Up) {
@@ -4183,10 +4279,9 @@ BarWidget {
             fontFamily: root.bar.fontFamily
           }
 
-          // Somewhere to go rather than something to play, said once at the
-          // end of the row. The distinction is not decorative: a service can
-          // mark a container playable and still refuse its id, so the widget
-          // must never offer one as a track.
+          // Somewhere to go, said once at the end of the row. On an album or a
+          // playlist the row plays, so the chevron is a button of its own; on
+          // every other row it only says what pressing the row does.
           Text {
             textFormat: Text.PlainText
             id: entryInto
@@ -4199,9 +4294,26 @@ BarWidget {
                      || entry.kind === "linkService"
                      || (entry.kind === "categoryHeader" && entry.payload.more !== "")
             text: "›"
-            color: root.secondaryFg
+            color: intoArea.containsMouse ? root.bar.foreground : root.secondaryFg
             font.family: root.bar.fontFamily
             font.pixelSize: Style.font.body
+
+            MouseArea {
+              id: intoArea
+              anchors.fill: parent
+              anchors.margins: -Style.space(5)
+              enabled: entry.kind === "container" && root.playsWhole(entry.payload)
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onEntered: if (root.bar) root.bar.showTooltip(entryInto, root.strings.openContainer)
+              onExited: if (root.bar) root.bar.hideTooltip(entryInto)
+              // The row underneath would play it.
+              onClicked: function(mouse) {
+                mouse.accepted = true
+                if (root.bar) root.bar.hideTooltip(entryInto)
+                root.openRow(entry.modelData)
+              }
+            }
           }
 
           // What the chevron beside it will do. On a service heading that is
@@ -4226,8 +4338,7 @@ BarWidget {
 
           // Add to the queue rather than play now, on the right where the row
           // already puts what it *does* - the chevron says "go here", this says
-          // "keep this for later", and the two are mutually exclusive because a
-          // container is never queueable.
+          // "keep this for later". An album or a playlist has both, side by side.
           //
           // Whether it appears is the CLI's answer, not a guess from the type:
           // see `canQueue`. A row that cannot be queued simply has no button,
@@ -4236,8 +4347,10 @@ BarWidget {
             textFormat: Text.PlainText
             id: entryAdd
             anchors.verticalCenter: parent.verticalCenter
-            anchors.right: parent.right
-            anchors.rightMargin: Style.space(8)
+            anchors.right: entryInto.visible ? entryInto.left : parent.right
+            // Wide enough beside the chevron that the two press areas, each
+            // reaching past its glyph, do not overlap.
+            anchors.rightMargin: entryInto.visible ? Style.space(12) : Style.space(8)
             visible: entry.actionable && root.canQueue(entry.payload)
             text: root.glyphs.add
             color: addArea.containsMouse ? root.bar.foreground : root.secondaryFg
@@ -4289,9 +4402,9 @@ BarWidget {
             anchors.left: entryMark.visible
               ? entryMark.right
               : (entryArt.visible ? entryArt.right : parent.left)
-            anchors.right: entryInto.visible
-              ? entryInto.left
-              : (entryAdd.visible ? entryAdd.left : parent.right)
+            anchors.right: entryAdd.visible
+              ? entryAdd.left
+              : (entryInto.visible ? entryInto.left : parent.right)
             anchors.leftMargin: Style.space(6)
             anchors.rightMargin: Style.space(8)
             spacing: Style.space(1)

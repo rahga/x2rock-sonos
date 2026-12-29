@@ -56,6 +56,16 @@ Each room's music glyph opens the picker. Its rows, top to bottom:
   Sonos app greys out after their service was removed — are left out, since nothing here can act
   on them.
 
+In a service, or among search results, choosing an **album or a playlist plays all of it**, added
+to the end of the room's queue. Its `›`, or the Right arrow, opens it instead, and a **song chosen
+inside plays on from there** into the rest of the list. `+` adds it to the queue without playing.
+Artists, genres and other places only open. A song from a search plays alone.
+
+Starting partway through needs `x2rock play-item --track`, which is newer than x2rock 0.2.0. With
+an older x2rock, an album or playlist still plays whole and its first song still plays on, but any
+other song in it plays alone. In a household with UPnP turned off in the Sonos app there is no queue
+to add to, so albums and playlists only open and songs play alone.
+
 Typing filters favorites and kept items as well as searching, so a name you saved and a name a
 service knows both answer the same box.
 
@@ -191,6 +201,7 @@ Anything the bar's font can draw works, including plain text — `"music":
 | `searching` / `searchError` | `Searching…` / `Could not reach %1` |
 | `searchFailed` | `Search failed` — in place of `searchError` for a merged search, which cannot blame one service |
 | `addToQueue` | `Add to queue` — the `+` button's tooltip |
+| `openContainer` | `See what is in it` — the tooltip on the `›` of an album or a playlist, where pressing the row plays it |
 | `tooltipNightSound` / `tooltipSpeech` | `Night Sound` / `Speech Enhancement` — tooltips on a soundbar's two toggles |
 | `untitledTrack` | `(no title from the player)` — a queue row the player holds no metadata for |
 | `link` | `Link` — on a service in the index that has no account on this machine. Deliberately not "register": linking stores *this machine's* token, which buys search and browse. What makes a service's tracks **queue** is the household holding its own account, added in the Sonos app, which nothing in the widget can do |
