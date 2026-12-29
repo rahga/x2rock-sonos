@@ -63,7 +63,8 @@ Artists, genres and other places only open. A song from a search plays alone.
 
 Starting partway through needs `x2rock play-item --track`, which is newer than x2rock 0.2.0. With
 an older x2rock, an album or playlist still plays whole and its first song still plays on, but any
-other song in it plays alone. In a household with UPnP turned off in the Sonos app there is no queue
+other song in it plays alone. It also plays alone where the album or playlist will not go in the
+queue, as with a service linked here that the household has no account for. In a household with UPnP turned off in the Sonos app there is no queue
 to add to, so albums and playlists only open and songs play alone.
 
 Typing filters favorites and kept items as well as searching, so a name you saved and a name a

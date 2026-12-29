@@ -184,6 +184,13 @@ BarWidget {
   /// Whether this x2rock has `play-item --track`, which 0.2.0 does not. Without
   /// it a song past the first plays alone, as it did before the flag existed.
   property bool canStartAtTrack: false
+  /// Whether it has `--no-wait` and `--song`, which came together. Without the
+  /// first a play is waited for, and the next pick refused, until it is heard.
+  property bool canSkipWait: false
+  /// The song to play by itself if the album or playlist it was chosen in will
+  /// not go in the queue: a service the household holds no account for can only
+  /// be streamed, and a stream is one song.
+  property var playAlone: null
 
   readonly property bool browsing: browseStack.length > 0
   readonly property var browseFrame: browsing ? browseStack[browseStack.length - 1] : null
@@ -829,7 +836,7 @@ BarWidget {
     root.loadFavorites()
     root.loadBookmarks()
     root.loadRecent()
-    if (!root.canStartAtTrack && !trackFlagProc.running) trackFlagProc.running = true
+    if (!(root.canStartAtTrack && root.canSkipWait) && !trackFlagProc.running) trackFlagProc.running = true
     // Re-read on every open, like favorites: an account linked in a terminal
     // minutes ago should not need a shell restart to reach the picker.
     root.loadLinkedServices()
@@ -1292,24 +1299,54 @@ BarWidget {
   // re-running the search to find it again would cost a second round trip and
   // could land on a different hit if the service reordered.
   // `track` starts an album or a playlist at that song; the first needs no flag.
-  function playSearchResult(room, item, track) {
+  // `song` is that song's own row.
+  function playSearchResult(room, item, track, song) {
     if (!item || playProc.running) return
-    root.focusedName = room
     var service = root.serviceOf(item)
     if (service === "") return
+    root.startPlay(room, root.playItemArgs(service, item, track, song))
+    if (song) root.playAlone = { room: room, args: root.playItemArgs(service, song) }
+  }
+
+  function playItemArgs(service, item, track, song) {
     // The row's kind decides how it plays: a live stream is streamed, and
     // anything on-demand has to go in the queue, because the player is the only
     // thing that can resolve a service's protected media. Passing it saves the
     // CLI a guess it would otherwise have to make by trying and falling back.
-    var command = [root.command, "play-item", "-s", service,
-                   String(item.id), "--title", String(item.name || ""),
-                   "-r", room]
-    if (item.type) command.push("--kind", String(item.type))
-    if (track > 1) command.push("--track", String(track))
-    playProc.command = command
-    playProc.running = true
+    var args = ["play-item", "-s", service, String(item.id),
+                "--title", String(item.name || "")]
+    if (item.type) args.push("--kind", String(item.type))
+    if (track > 1) {
+      args.push("--track", String(track))
+      if (song && root.canSkipWait) args.push("--song", String(song.id))
+    }
+    return args
+  }
+
+  /// Run one play and give way to the rooms. Not waited for past the player
+  /// accepting it: the next pick needs the process, and why a room went silent
+  /// comes from the daemon.
+  function startPlay(room, args) {
+    root.focusedName = room
+    root.playAlone = null
+    root.runPlay(room, args)
     root.closePicker()
     root.backToRooms()
+  }
+
+  function runPlay(room, args) {
+    var waits = args[0] !== "favorite" && root.canSkipWait
+    playProc.command = [root.command].concat(args)
+                       .concat(waits ? ["--no-wait"] : []).concat(["-r", room])
+    playProc.running = true
+  }
+
+  /// The second try, once: see `playAlone`.
+  function retryAlone() {
+    var alone = root.playAlone
+    if (!alone || playProc.running) return
+    root.playAlone = null
+    root.runPlay(alone.room, alone.args)
   }
 
   /// A row inside an open container. A song in an album or a playlist plays the
@@ -1323,7 +1360,7 @@ BarWidget {
       return
     }
     root.playSearchResult(room, { id: frame.id, name: frame.title, type: frame.kind,
-                                  service: frame.service }, place)
+                                  service: frame.service }, place, item)
   }
 
   // Asked of the help text rather than the version: a build from source between
@@ -1333,7 +1370,10 @@ BarWidget {
     command: [root.command, "play-item", "--help"]
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.canStartAtTrack = /--track\b/.test(text || "")
+      onStreamFinished: {
+        root.canStartAtTrack = /--track\b/.test(text || "")
+        root.canSkipWait = /--no-wait\b/.test(text || "")
+      }
     }
   }
 
@@ -1495,14 +1535,16 @@ BarWidget {
   // keeping the same object twice replaces rather than duplicates.
   function playBookmark(room, item) {
     if (!item || playProc.running) return
-    root.focusedName = room
-    playProc.command = [root.command, "bookmark", String(item.name || ""), "-r", room]
-    playProc.running = true
-    root.closePicker()
-    root.backToRooms()
+    root.startPlay(room, ["bookmark", String(item.name || "")])
   }
 
-  Process { id: playProc }
+  Process {
+    id: playProc
+    onExited: function(code) {
+      if (code === 0) root.playAlone = null
+      else Qt.callLater(root.retryAlone)
+    }
+  }
 
   // Cover art goes through `x2rock art`, never straight to an `Image`: that
   // command fetches only https or a speaker's own :1400, caps each image in
@@ -1663,20 +1705,12 @@ BarWidget {
   /// one on the way.
   function playRecent(room, item) {
     if (!item || playProc.running) return
-    root.focusedName = room
-    playProc.command = [root.command, "replay", String(item.id), "-r", room]
-    playProc.running = true
-    root.closePicker()
-    root.backToRooms()
+    root.startPlay(room, ["replay", String(item.id)])
   }
 
   function playFavorite(room, favorite) {
     if (!favorite || playProc.running) return
-    root.focusedName = room
-    playProc.command = [root.command, "favorite", String(favorite.id), "-r", room]
-    playProc.running = true
-    root.closePicker()
-    root.backToRooms()
+    root.startPlay(room, ["favorite", String(favorite.id)])
   }
 
   /// Choosing something to play is the end of that errand, so the panel that
