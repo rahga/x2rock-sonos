@@ -1906,6 +1906,9 @@ BarWidget {
     // that hides the mark with it.
     if (root.noSource(player)) return "No content"
     if (!player) return ""
+    // Why it is silent, from the daemon, which clears it once anything plays.
+    var failed = player.metadata ? String(player.metadata["x2rock:playbackError"] || "") : ""
+    if (failed) return failed
     if (!root.stationOf(player) && root.isLiveStream(player)) {
       var info = root.streamInfoOf(player)
       if (info) return info
