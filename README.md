@@ -63,9 +63,12 @@ Artists, genres and other places only open. A song from a search plays alone.
 
 Starting partway through needs `x2rock play-item --track`, which is newer than x2rock 0.2.0. With
 an older x2rock, an album or playlist still plays whole and its first song still plays on, but any
-other song in it plays alone. It also plays alone where the album or playlist will not go in the
-queue, as with a service linked here that the household has no account for. In a household with UPnP turned off in the Sonos app there is no queue
-to add to, so albums and playlists only open and songs play alone.
+other song in it plays alone. A song also plays alone where its album or playlist will not go in
+the queue, as with a service linked here that the household has no account for. In a household with
+UPnP turned off in the Sonos app there is no queue to add to, so albums and playlists only open and
+songs play alone.
+
+A pick that could not be played says so on the room's line.
 
 Typing filters favorites and kept items as well as searching, so a name you saved and a name a
 service knows both answer the same box.
@@ -214,6 +217,7 @@ Anything the bar's font can draw works, including plain text — `"music":
 | `up` | `← %1` — the row back out of a container. `%1` is where it goes: the parent's name, or the service's own at the top of the tree |
 | `pickerHome` | `Back` — what `up` names from the Services index: the favorites and kept items it opened over |
 | `browseLoading` / `browseError` | `Opening…` / `Could not open that` |
+| `playError` | `Could not play %1` (the item) |
 | `browseEmpty` | `Nothing here` — a container the service says is empty |
 | `servicesHint` | `Open a service to browse it, or link one that has no account here` — the note at the top of the Services index, saying what the list is for |
 | `noFavorites` / `favoritesError` | `Nothing saved yet` / `Could not read favorites` |

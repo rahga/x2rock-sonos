@@ -184,13 +184,14 @@ BarWidget {
   /// Whether this x2rock has `play-item --track`, which 0.2.0 does not. Without
   /// it a song past the first plays alone, as it did before the flag existed.
   property bool canStartAtTrack: false
-  /// Whether it has `--no-wait` and `--song`, which came together. Without the
-  /// first a play is waited for, and the next pick refused, until it is heard.
+  /// Whether it has `--no-wait`, and `--song` and `--song-title` with it. Without
+  /// the first a play is waited for, and the next pick refused, until it is heard.
   property bool canSkipWait: false
-  /// The song to play by itself if the album or playlist it was chosen in will
-  /// not go in the queue: a service the household holds no account for can only
-  /// be streamed, and a stream is one song.
-  property var playAlone: null
+  /// The room whose last pick x2rock could not play at all, and what to say there
+  /// for a few seconds. The picker has closed by then, and the room itself never
+  /// heard of it.
+  property string playFailedIn: ""
+  property string playFailedText: ""
 
   readonly property bool browsing: browseStack.length > 0
   readonly property var browseFrame: browsing ? browseStack[browseStack.length - 1] : null
@@ -1129,7 +1130,7 @@ BarWidget {
       // Deferred for the reason `queueProc` defers its own: this and
       // `onStreamFinished` can land in either order.
       Qt.callLater(root.resyncBrowse)
-      if (code !== 0 && root.browseAskedFor === root.browseKey(root.browseFrame)) {
+      if (code !== 0 && root.browseAskedHere()) {
         // Gentle here, blunt in the CLI. A container that will not open leaves
         // the path where it is, so "back" still works: the alternative is
         // dropping someone out of a tree they were halfway down.
@@ -1149,7 +1150,7 @@ BarWidget {
       onStreamFinished: {
         // A reply for a frame since left. Shown under the one now open, its
         // rows would carry their places into the wrong album.
-        if (root.browseAskedFor !== root.browseKey(root.browseFrame)) return
+        if (!root.browseAskedHere()) return
         // `[]` is an empty container, which is an answer.
         var items = root.itemsFrom(text)
         if (items === null) {
@@ -1231,8 +1232,10 @@ BarWidget {
   function fetchBrowse() {
     var frame = root.browseFrame
     // A frame naming no service is the index, which answers itself.
-    if (!frame || !frame.service || browseProc.running) return
+    if (!frame || !frame.service) return
     root.browseStatus = root.strings.browseLoading
+    // `resyncBrowse` comes back for this frame when that run ends.
+    if (browseProc.running) return
     root.browseAskedFor = root.browseKey(frame)
     browseProc.command = [root.command, "browse", "-s", frame.service,
                           "--json", "--count", String(root.browseCount), frame.id]
@@ -1241,8 +1244,11 @@ BarWidget {
 
   /// Fetch the frame on screen if the run that just ended was for another one.
   function resyncBrowse() {
-    if (browseProc.running || !root.browsing) return
-    if (root.browseAskedFor !== root.browseKey(root.browseFrame)) root.fetchBrowse()
+    if (!root.browseAskedHere()) root.fetchBrowse()
+  }
+
+  function browseAskedHere() {
+    return root.browseAskedFor === root.browseKey(root.browseFrame)
   }
 
   function clearBrowse() {
@@ -1268,10 +1274,8 @@ BarWidget {
   /// household with UPnP off has no queue to put it in, and then opening it is
   /// all that works. An audiobook is queueable too but is left to its chapters.
   function playsWhole(item) {
-    if (!item || !item.container || !root.canQueue(item)) return false
-    var kind = String(item.type || "").toLowerCase()
-    return kind === "album" || kind === "playlist"
-           || kind === "tracklist" || kind === "artisttracklist"
+    return !!(item && item.container) && root.canQueue(item)
+           && String(item.type || "").toLowerCase() !== "audiobook"
   }
 
   Process {
@@ -1298,17 +1302,15 @@ BarWidget {
   // `play-item`, not `search --play N`: the widget already holds the id, and
   // re-running the search to find it again would cost a second round trip and
   // could land on a different hit if the service reordered.
-  // `track` starts an album or a playlist at that song; the first needs no flag.
-  // `song` is that song's own row.
-  function playSearchResult(room, item, track, song) {
+  // `song` is a row of the album or playlist `item`, to start it at.
+  function playSearchResult(room, item, song) {
     if (!item || playProc.running) return
     var service = root.serviceOf(item)
     if (service === "") return
-    root.startPlay(room, root.playItemArgs(service, item, track, song))
-    if (song) root.playAlone = { room: room, args: root.playItemArgs(service, song) }
+    root.startPlay(room, root.playItemArgs(service, item, song), item.name)
   }
 
-  function playItemArgs(service, item, track, song) {
+  function playItemArgs(service, item, song) {
     // The row's kind decides how it plays: a live stream is streamed, and
     // anything on-demand has to go in the queue, because the player is the only
     // thing that can resolve a service's protected media. Passing it saves the
@@ -1316,37 +1318,30 @@ BarWidget {
     var args = ["play-item", "-s", service, String(item.id),
                 "--title", String(item.name || "")]
     if (item.type) args.push("--kind", String(item.type))
-    if (track > 1) {
-      args.push("--track", String(track))
-      if (song && root.canSkipWait) args.push("--song", String(song.id))
-    }
+    // The first song needs only its name: should the album or playlist not go in
+    // the queue, the CLI plays the song by itself.
+    if (song && root.canSkipWait)
+      args.push("--track", String(song.place), "--song", String(song.id),
+                "--song-title", String(song.name || ""))
+    else if (song && song.place > 1)
+      args.push("--track", String(song.place))
     return args
   }
 
   /// Run one play and give way to the rooms. Not waited for past the player
   /// accepting it: the next pick needs the process, and why a room went silent
   /// comes from the daemon.
-  function startPlay(room, args) {
+  function startPlay(room, args, name) {
     root.focusedName = room
-    root.playAlone = null
-    root.runPlay(room, args)
+    root.playFailedIn = ""
+    playProc.room = room
+    playProc.name = String(name || "")
+    // `favorite` never waits, and has no such flag.
+    var skipWait = root.canSkipWait && args[0] !== "favorite"
+    playProc.command = [root.command].concat(args, skipWait ? ["--no-wait"] : [], ["-r", room])
+    playProc.running = true
     root.closePicker()
     root.backToRooms()
-  }
-
-  function runPlay(room, args) {
-    var waits = args[0] !== "favorite" && root.canSkipWait
-    playProc.command = [root.command].concat(args)
-                       .concat(waits ? ["--no-wait"] : []).concat(["-r", room])
-    playProc.running = true
-  }
-
-  /// The second try, once: see `playAlone`.
-  function retryAlone() {
-    var alone = root.playAlone
-    if (!alone || playProc.running) return
-    root.playAlone = null
-    root.runPlay(alone.room, alone.args)
   }
 
   /// A row inside an open container. A song in an album or a playlist plays the
@@ -1360,7 +1355,7 @@ BarWidget {
       return
     }
     root.playSearchResult(room, { id: frame.id, name: frame.title, type: frame.kind,
-                                  service: frame.service }, place, item)
+                                  service: frame.service }, item)
   }
 
   // Asked of the help text rather than the version: a build from source between
@@ -1372,7 +1367,7 @@ BarWidget {
       waitForEnd: true
       onStreamFinished: {
         root.canStartAtTrack = /--track\b/.test(text || "")
-        root.canSkipWait = /--no-wait\b/.test(text || "")
+        root.canSkipWait = /--song-title\b/.test(text || "")
       }
     }
   }
@@ -1535,15 +1530,25 @@ BarWidget {
   // keeping the same object twice replaces rather than duplicates.
   function playBookmark(room, item) {
     if (!item || playProc.running) return
-    root.startPlay(room, ["bookmark", String(item.name || "")])
+    root.startPlay(room, ["bookmark", String(item.name || "")], item.name)
   }
 
   Process {
     id: playProc
+    property string room: ""
+    property string name: ""
     onExited: function(code) {
-      if (code === 0) root.playAlone = null
-      else Qt.callLater(root.retryAlone)
+      if (code === 0) return
+      root.playFailedText = root.strings.playError.arg(playProc.name)
+      root.playFailedIn = playProc.room
+      playFailedTimer.restart()
     }
+  }
+
+  Timer {
+    id: playFailedTimer
+    interval: 8000
+    onTriggered: root.playFailedIn = ""
   }
 
   // Cover art goes through `x2rock art`, never straight to an `Image`: that
@@ -1705,12 +1710,12 @@ BarWidget {
   /// one on the way.
   function playRecent(room, item) {
     if (!item || playProc.running) return
-    root.startPlay(room, ["replay", String(item.id)])
+    root.startPlay(room, ["replay", String(item.id)], item.name)
   }
 
   function playFavorite(room, favorite) {
     if (!favorite || playProc.running) return
-    root.startPlay(room, ["favorite", String(favorite.id)])
+    root.startPlay(room, ["favorite", String(favorite.id)], favorite.name)
   }
 
   /// Choosing something to play is the end of that errand, so the panel that
@@ -1936,6 +1941,7 @@ BarWidget {
   /// A stream that carries a real track keeps the ordinary shape: its title
   /// stays on top and its station is already a field of its own.
   function nowLine(player) {
+    if (player && root.playFailedIn === player.identity) return root.playFailedText
     // Nothing loaded: say so, as the Sonos app does, rather than an empty line
     // that hides the mark with it.
     if (root.noSource(player)) return "No content"
@@ -2896,6 +2902,7 @@ BarWidget {
     "up": "← %1",
     "browseLoading": "Opening…",
     "browseError": "Could not open that",
+    "playError": "Could not play %1",
     "browseEmpty": "Nothing here",
     "nothingQueued": "Nothing queued",
     "queueError": "Could not read the queue",
